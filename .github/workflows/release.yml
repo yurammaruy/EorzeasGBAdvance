@@ -1,0 +1,112 @@
+name: Build and Release
+
+# Este "robo" compila o plugin sozinho nos servidores do GitHub e publica o arquivo
+# de instalacao (latest.zip) e o repo.json que o Dalamud usa. Nao precisa compilar nada no seu PC.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'EorzeasGBAdvance/**'
+      - '.github/workflows/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Download Dalamud
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:APPDATA 'XIVLauncher\addon\Hooks\dev'
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Invoke-WebRequest -Uri 'https://goatcorp.github.io/dalamud-distrib/latest.zip' -OutFile dalamud.zip
+          Expand-Archive -Force dalamud.zip $dest
+          "DALAMUD_HOME=$dest" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build plugin
+        run: dotnet build EorzeasGBAdvance/EorzeasGBAdvance.csproj -c Release
+
+      - name: Package and create repo.json
+        id: pkg
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem -Recurse EorzeasGBAdvance/bin -Filter latest.zip | Select-Object -First 1
+          if (-not $zip) { throw 'latest.zip nao foi gerado pelo build' }
+
+          $tmp = Join-Path $env:RUNNER_TEMP 'pkg'
+          if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+          Expand-Archive -Force $zip.FullName $tmp
+          $mf = Get-ChildItem $tmp -Recurse -Filter 'EorzeasGBAdvance.json' | Select-Object -First 1
+          if (-not $mf) { throw 'manifesto EorzeasGBAdvance.json nao encontrado dentro do latest.zip' }
+          $m = Get-Content $mf.FullName -Raw | ConvertFrom-Json
+
+          $api = 15
+          if ($m.DalamudApiLevel) { $api = [int]$m.DalamudApiLevel }
+          $ver = [string]$m.AssemblyVersion
+          if (-not $ver) { $ver = '1.0.0.0' }
+
+          $repo = 'https://github.com/yurammaruy/EorzeasGBAdvance'
+          $raw  = 'https://raw.githubusercontent.com/yurammaruy/EorzeasGBAdvance/main'
+          $dl   = "$repo/releases/latest/download/latest.zip"
+
+          $entry = [ordered]@{
+            Author                 = 'Lirou Chiken'
+            Name                   = [string]$m.Name
+            InternalName           = [string]$m.InternalName
+            AssemblyVersion        = $ver
+            TestingAssemblyVersion = $null
+            Description            = [string]$m.Description
+            Punchline              = [string]$m.Punchline
+            ApplicableVersion      = 'any'
+            RepoUrl                = $repo
+            Tags                   = @($m.Tags)
+            DalamudApiLevel        = $api
+            LoadPriority           = 0
+            IsHide                 = $false
+            IsTestingExclusive     = $false
+            DownloadCount          = 0
+            LastUpdate             = [string][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+            DownloadLinkInstall    = $dl
+            DownloadLinkTesting    = $dl
+            DownloadLinkUpdate     = $dl
+            IconUrl                = "$raw/images/icon.png"
+            ImageUrls              = @("$raw/images/banner.png")
+            Changelog              = "Versao $ver"
+          }
+          New-Item -ItemType Directory -Force -Path release_assets | Out-Null
+          Copy-Item $zip.FullName 'release_assets/latest.zip'
+          $json = ConvertTo-Json -InputObject @($entry) -Depth 6
+          Set-Content -Path 'release_assets/repo.json' -Value $json -Encoding utf8
+          Write-Host $json
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.pkg.outputs.version }}
+          name: Eorzeas GBAdvance ${{ steps.pkg.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          make_latest: true
+          body: |
+            Eorzeas GBAdvance ${{ steps.pkg.outputs.version }}
+
+            Para instalar: no jogo, abra /xlsettings > Experimental > Custom Plugin Repositories e cole
+            https://github.com/yurammaruy/EorzeasGBAdvance/releases/latest/download/repo.json
+          files: |
+            release_assets/latest.zip
+            release_assets/repo.json
