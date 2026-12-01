@@ -38,14 +38,33 @@ jobs:
           Expand-Archive -Force dalamud.zip $dest
           "DALAMUD_HOME=$dest" | Out-File -FilePath $env:GITHUB_ENV -Append
 
+      - name: Find project file
+        id: proj
+        shell: pwsh
+        run: |
+          $p = Get-ChildItem -Recurse -Filter 'EorzeasGBAdvance.csproj' | Select-Object -First 1
+          if (-not $p) {
+            Write-Host 'EorzeasGBAdvance.csproj NAO foi encontrado. Arquivos do repositorio:'
+            Get-ChildItem -Recurse -Depth 3 | Where-Object { $_.FullName -notmatch '\\.git\\' } | ForEach-Object { Write-Host $_.FullName }
+            throw 'EorzeasGBAdvance.csproj nao foi encontrado no repositorio'
+          }
+          Write-Host "Projeto encontrado em: $($p.FullName)"
+          "dir=$($p.DirectoryName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "file=$($p.FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
       - name: Build plugin
-        run: dotnet build EorzeasGBAdvance/EorzeasGBAdvance.csproj -c Release
+        shell: pwsh
+        env:
+          PROJ_FILE: ${{ steps.proj.outputs.file }}
+        run: dotnet build "$env:PROJ_FILE" -c Release
 
       - name: Package and create repo.json
         id: pkg
         shell: pwsh
+        env:
+          PROJ_DIR: ${{ steps.proj.outputs.dir }}
         run: |
-          $zip = Get-ChildItem -Recurse EorzeasGBAdvance/bin -Filter latest.zip | Select-Object -First 1
+          $zip = Get-ChildItem -Recurse (Join-Path $env:PROJ_DIR 'bin') -Filter latest.zip | Select-Object -First 1
           if (-not $zip) { throw 'latest.zip nao foi gerado pelo build' }
 
           $tmp = Join-Path $env:RUNNER_TEMP 'pkg'
