@@ -26,7 +26,7 @@
 
 1. ゲーム内で `/xlsettings` と入力し、**Experimental** を開き、**Custom Plugin Repositories** に下のアドレスを貼り付けて **+** を押し、**Save and Close** をクリックします：
    ```
-   https://github.com/yurammaruy/EorzeasGBAdvance/releases/latest/download/repo.json
+   https://raw.githubusercontent.com/yurammaruy/EorzeasGBAdvance/main/repo.json
    ```
 2. `/xlplugins` と入力し、*All Plugins* で **Eorzeas GBAdvance** を探して **Install** を押します。
 3. `/gba` と入力し、ROM フォルダーを開くボタン（**Abrir pasta de ROMs**）を押して、ゲーム（`.gba`、`.gb`、`.gbc`、`.zip`）をコピーします。

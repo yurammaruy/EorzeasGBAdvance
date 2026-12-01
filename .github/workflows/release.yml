@@ -95,6 +95,24 @@ jobs:
           Write-Host $json
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
+      - name: Update repo.json in main
+        shell: pwsh
+        run: |
+          $new = @(Get-Content release_assets/repo.json -Raw | ConvertFrom-Json)
+          $changed = $true
+          if (Test-Path repo.json) {
+            $old = @(Get-Content repo.json -Raw | ConvertFrom-Json)
+            if ($old.Count -gt 0 -and $old[0].AssemblyVersion -eq $new[0].AssemblyVersion -and $old[0].DalamudApiLevel -eq $new[0].DalamudApiLevel -and $old[0].Description -eq $new[0].Description) { $changed = $false }
+          }
+          if ($changed) {
+            Copy-Item release_assets/repo.json repo.json -Force
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add repo.json
+            git commit -m 'Atualiza repo.json'
+            git push origin HEAD:main
+          }
+
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
@@ -106,7 +124,7 @@ jobs:
             Eorzeas GBAdvance ${{ steps.pkg.outputs.version }}
 
             Para instalar: no jogo, abra /xlsettings > Experimental > Custom Plugin Repositories e cole
-            https://github.com/yurammaruy/EorzeasGBAdvance/releases/latest/download/repo.json
+            https://raw.githubusercontent.com/yurammaruy/EorzeasGBAdvance/main/repo.json
           files: |
             release_assets/latest.zip
             release_assets/repo.json

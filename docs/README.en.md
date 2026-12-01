@@ -26,7 +26,7 @@
 
 1. In game, type `/xlsettings`, open **Experimental** and, under **Custom Plugin Repositories**, paste the address below, click **+**, then **Save and Close**:
    ```
-   https://github.com/yurammaruy/EorzeasGBAdvance/releases/latest/download/repo.json
+   https://raw.githubusercontent.com/yurammaruy/EorzeasGBAdvance/main/repo.json
    ```
 2. Type `/xlplugins`, find **Eorzeas GBAdvance** under *All Plugins* and click **Install**.
 3. Type `/gba`, click **Open ROM folder** (**Abrir pasta de ROMs**) and copy your games (`.gba`, `.gb`, `.gbc` or `.zip`) there.
