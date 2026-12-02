@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -23,7 +24,7 @@ namespace FFEmu;
 [Serializable]
 public class Configuration : IPluginConfiguration
 {
-    public int Version { get; set; } = 2;
+    public int Version { get; set; } = 3;
     public int Inches { get; set; } = 22;        // 14, 17, 22 ou 55
     public float Distance { get; set; } = 2.0f;  // distancia da tela ate o personagem
     public float Height { get; set; } = 1.3f;    // altura do centro da tela
@@ -31,23 +32,30 @@ public class Configuration : IPluginConfiguration
     public bool Occlusion { get; set; } = true;  // personagem "na frente" da tela quando estiver entre a camera e ela
     public bool UseEmote { get; set; } = true;   // faz o personagem usar um emote enquanto joga
     public string EmoteCommand { get; set; } = "/tomescroll";
-    public bool UsePad { get; set; } = true;     // aceita controle (XInput)
     public float Volume { get; set; } = 0.6f;    // volume do emulador (0 a 1), teclas + e -
     public bool HideToTray { get; set; } = true; // esconde o mGBA na bandeja do sistema (perto do relogio)
-    public int Language { get; set; } = 0;       // idioma dos creditos (0 = portugues)
+    public int Language { get; set; } = 0;       // 0 = portugues (padrao), 1 = ingles, 2 = japones, 3 = alemao, 4 = frances
+    public string RomFolder { get; set; } = "";  // vazio = pasta padrao do plugin
+    public float IconX { get; set; } = -1f;      // posicao do icone de pausa
+    public float IconY { get; set; } = -1f;
+
+    public void ResetKeepLanguage()
+    {
+        var d = new Configuration();
+        Inches = d.Inches; Distance = d.Distance; Height = d.Height; FlipSide = d.FlipSide; Occlusion = d.Occlusion;
+        UseEmote = d.UseEmote; EmoteCommand = d.EmoteCommand; Volume = d.Volume; HideToTray = d.HideToTray;
+        RomFolder = d.RomFolder; IconX = d.IconX; IconY = d.IconY;
+    }
 }
 
 public sealed class Plugin : IDalamudPlugin
 {
+    const string PluginVersion = "1.1";
+
     // ---------- Windows API ----------
     delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
     [StructLayout(LayoutKind.Sequential)]
     struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam; public IntPtr lParam; public uint time; public int ptX; public int ptY; }
-    [StructLayout(LayoutKind.Sequential)]
-    struct XINPUT_GAMEPAD { public ushort wButtons; public byte bLeftTrigger; public byte bRightTrigger; public short sThumbLX; public short sThumbLY; public short sThumbRX; public short sThumbRY; }
-    [StructLayout(LayoutKind.Sequential)]
-    struct XINPUT_STATE { public uint dwPacketNumber; public XINPUT_GAMEPAD Gamepad; }
-    [DllImport("xinput1_4.dll")] static extern uint XInputGetState(uint index, out XINPUT_STATE state);
     [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetWindowsHookEx(int id, LowLevelKeyboardProc fn, IntPtr mod, uint thread);
     [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hhk);
     [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hhk, int code, IntPtr wParam, IntPtr lParam);
@@ -162,20 +170,173 @@ callbacks:add("frame", function()
 end)
 """;
 
-    // GBA: A=1 B=2 Select=4 Start=8 Direita=16 Esquerda=32 Cima=64 Baixo=128 R=256 L=512
-    static readonly (int vk, int bit)[] KeyMap =
+    // ---------- Controles: iguais aos configurados no mGBA ----------
+    static readonly (string name, int bit)[] GbaButtons =
     {
-        (0x58, 1),   // X  -> A
-        (0x5A, 2),   // Z  -> B
-        (0x08, 4),   // Backspace -> Select
-        (0x0D, 8),   // Enter -> Start
-        (0x27, 16),  // seta direita
-        (0x25, 32),  // seta esquerda
-        (0x26, 64),  // seta cima
-        (0x28, 128), // seta baixo
-        (0x45, 256), // E -> R
-        (0x51, 512), // Q -> L
+        ("A", 1), ("B", 2), ("Select", 4), ("Start", 8), ("Right", 16), ("Left", 32), ("Up", 64), ("Down", 128), ("R", 256), ("L", 512)
     };
+
+    // padrao do mGBA: A=X, B=Z, L=A, R=S, Start=Enter, Select=Backspace, direcional = setas
+    static readonly Dictionary<int, int[]> DefaultKeys = new()
+    {
+        [1] = new[] { 0x58 }, [2] = new[] { 0x5A }, [4] = new[] { 0x08 }, [8] = new[] { 0x0D },
+        [16] = new[] { 0x27 }, [32] = new[] { 0x25 }, [64] = new[] { 0x26 }, [128] = new[] { 0x28 },
+        [256] = new[] { 0x53 }, [512] = new[] { 0x41 }
+    };
+
+    Dictionary<int, List<int>> kbKeys = new();
+    bool controlsFromFile;
+
+    // converte o codigo de tecla do Qt (usado pelo mGBA) para o codigo virtual de tecla do Windows
+    static int QtToVk(int q)
+    {
+        if (q <= 0) return 0;
+        if (q >= 0x01000000)
+        {
+            switch (q)
+            {
+                case 0x01000000: return 0x1B; // Esc
+                case 0x01000001: return 0x09; // Tab
+                case 0x01000003: return 0x08; // Backspace
+                case 0x01000004:
+                case 0x01000005: return 0x0D; // Return / Enter
+                case 0x01000006: return 0x2D; // Insert
+                case 0x01000007: return 0x2E; // Delete
+                case 0x01000010: return 0x24; // Home
+                case 0x01000011: return 0x23; // End
+                case 0x01000012: return 0x25; // Left
+                case 0x01000013: return 0x26; // Up
+                case 0x01000014: return 0x27; // Right
+                case 0x01000015: return 0x28; // Down
+                case 0x01000016: return 0x21; // PageUp
+                case 0x01000017: return 0x22; // PageDown
+                case 0x01000020: return 0x10; // Shift
+                case 0x01000021: return 0x11; // Ctrl
+                case 0x01000023: return 0x12; // Alt
+            }
+            if (q >= 0x01000030 && q <= 0x0100003B) return 0x70 + (q - 0x01000030); // F1..F12
+            return 0;
+        }
+        if (q >= 'A' && q <= 'Z') return q;
+        if (q >= 'a' && q <= 'z') return q - 32;
+        if (q >= '0' && q <= '9') return q;
+        switch (q)
+        {
+            case ' ': return 0x20;
+            case ',': return 0xBC;
+            case '.': return 0xBE;
+            case ';': return 0xBA;
+            case '/': return 0xBF;
+            case '\'': return 0xDE;
+            case '[': return 0xDB;
+            case ']': return 0xDD;
+            case '\\': return 0xDC;
+            case '-': return 0xBD;
+            case '=': return 0xBB;
+            case '`': return 0xC0;
+        }
+        return 0;
+    }
+
+    static string VkName(int vk)
+    {
+        if (vk >= 0x41 && vk <= 0x5A) return ((char)vk).ToString();
+        if (vk >= 0x30 && vk <= 0x39) return ((char)vk).ToString();
+        if (vk >= 0x70 && vk <= 0x7B) return "F" + (vk - 0x6F);
+        switch (vk)
+        {
+            case 0x0D: return "Enter";
+            case 0x08: return "Backspace";
+            case 0x20: return "Space";
+            case 0x09: return "Tab";
+            case 0x1B: return "Esc";
+            case 0x25: return "←";
+            case 0x26: return "↑";
+            case 0x27: return "→";
+            case 0x28: return "↓";
+            case 0x10: return "Shift";
+            case 0x11: return "Ctrl";
+            case 0x12: return "Alt";
+            case 0x2D: return "Insert";
+            case 0x2E: return "Delete";
+            case 0x24: return "Home";
+            case 0x23: return "End";
+            case 0x21: return "PageUp";
+            case 0x22: return "PageDown";
+            case 0xBC: return ",";
+            case 0xBE: return ".";
+            case 0xBA: return ";";
+            case 0xBF: return "/";
+            case 0xDE: return "'";
+            case 0xDB: return "[";
+            case 0xDD: return "]";
+            case 0xDC: return "\\";
+            case 0xBD: return "-";
+            case 0xBB: return "=";
+            case 0xC0: return "`";
+        }
+        return "0x" + vk.ToString("X2");
+    }
+
+    void ReadMgbaControls()
+    {
+        var map = new Dictionary<int, List<int>>();
+        bool found = false;
+        try
+        {
+            var ini = Path.Combine(EmuDir, "config.ini");
+            if (File.Exists(ini))
+            {
+                bool inSection = false;
+                foreach (var raw in File.ReadLines(ini))
+                {
+                    var line = raw.Trim();
+                    if (line.StartsWith("["))
+                    {
+                        inSection = line.Contains("QT_K", StringComparison.OrdinalIgnoreCase)
+                                    && line.Contains("input", StringComparison.OrdinalIgnoreCase);
+                        continue;
+                    }
+                    if (!inSection) continue;
+                    int eq = line.IndexOf('=');
+                    if (eq <= 0) continue;
+                    var name = line.Substring(0, eq).Trim();
+                    var val = line.Substring(eq + 1).Trim();
+                    foreach (var (bn, bit) in GbaButtons)
+                    {
+                        if (!string.Equals(name, "key" + bn, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out var q))
+                        {
+                            int vk = QtToVk(q);
+                            if (vk != 0)
+                            {
+                                if (!map.TryGetValue(bit, out var l)) map[bit] = l = new List<int>();
+                                l.Add(vk);
+                                found = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception e) { log.Warning(e, "EorzeasGBAdvance: nao consegui ler os controles do mGBA"); }
+
+        foreach (var (_, bit) in GbaButtons)
+            if (!map.ContainsKey(bit)) map[bit] = new List<int>(DefaultKeys[bit]);
+        kbKeys = map;
+        controlsFromFile = found;
+    }
+
+    string ControlsSummary()
+    {
+        var parts = new List<string>();
+        foreach (var (name, bit) in GbaButtons)
+        {
+            var keys = kbKeys.TryGetValue(bit, out var l) ? l : new List<int>(DefaultKeys[bit]);
+            parts.Add(name + " = " + string.Join("/", keys.Select(VkName)));
+        }
+        return string.Join("   |   ", parts);
+    }
 
     // ---------- Servicos ----------
     readonly IDalamudPluginInterface pi;
@@ -189,8 +350,10 @@ end)
     readonly Configuration cfg;
 
     // ---------- Estado ----------
-    volatile bool active;       // emulador rodando e tela visivel
-    volatile bool paused;       // pausado: controles devolvidos ao FF14, tela continua visivel
+    enum PauseView { Icon, Tv }
+    volatile bool active;       // emulador rodando
+    volatile bool paused;       // pausado: mutado, controles devolvidos ao FF14
+    PauseView pauseView = PauseView.Icon;
     volatile bool busy;         // iniciando/fechando/trocando
     long blockUntil;            // continua bloqueando teclas um instante apos pausar/fechar
     volatile bool frameReady, saved, loading, switchRequested, copyPathRequested, emoteRequested;
@@ -203,12 +366,24 @@ end)
     string framePath = "";
     string currentRom = "";
     IDalamudTextureWrap? current, pending;
+    IDalamudTextureWrap? iconTex, iconTexPending;
     int lastMask = -1, romIndex;
-    bool escWasDown = true, padComboWas = true, resumeWas = true;
+    bool escWasDown = true, resumeWas = true;
     bool showUi;
+    bool iconDragging;
+    long lastVolStep, lastVolApply, showVolUntil;
+    bool volDirty;
+    volatile bool volBusy, volPending;
+    string status = "";
+    string settingsMsg = "";
+    string romInput = "";
+    bool romInputInit;
+    long reinstallArmedUntil;
+    volatile bool reinstalling;
+
     string BaseDir => pi.GetPluginConfigDirectory();
     string EmuDir => Path.Combine(BaseDir, "mGBA");
-    string RomDir => Path.Combine(BaseDir, "roms");
+    string RomDir => string.IsNullOrWhiteSpace(cfg.RomFolder) ? Path.Combine(BaseDir, "roms") : cfg.RomFolder;
     string MgbaExe => Path.Combine(EmuDir, "mGBA.exe");
     const string EmuVersion = "0.10.5";
     volatile bool emuReady, emuExtracting;
@@ -216,10 +391,6 @@ end)
     TrayIcon? tray;
     List<IntPtr> hiddenWindows = new();
     bool windowsShown;
-    long lastVolStep, lastVolApply, showVolUntil;
-    bool volDirty;
-    volatile bool volBusy;
-    string status = "Parado.";
 
     // gancho de teclado (so para segurar o Alt+Tab)
     LowLevelKeyboardProc? hookProc;
@@ -233,10 +404,13 @@ end)
         pi = pluginInterface; commands = commandManager; framework = fw; gui = gameGui;
         objects = objectTable; textures = textureProvider; keys = keyState; log = pluginLog;
         cfg = pi.GetPluginConfig() as Configuration ?? new Configuration();
+        Loc.Lang = Math.Clamp(cfg.Language, 0, Loc.LangNames.Length - 1);
+        status = Loc.T("st_stopped");
+        ReadMgbaControls();
 
         commands.AddHandler("/gba", new CommandInfo(OnCommand)
         {
-            HelpMessage = "/gba = configuracoes | /gba play | /gba pause | /gba resume | /gba stop (salva e fecha)"
+            HelpMessage = "/gba = window | /gba play | /gba pause | /gba resume | /gba stop"
         });
         pi.UiBuilder.Draw += Draw;
         pi.UiBuilder.OpenConfigUi += OpenUi;
@@ -245,6 +419,36 @@ end)
 
         new Thread(HookThread) { IsBackground = true, Name = "FFEmuHook" }.Start();
         Task.Run(() => EnsureEmulator());
+        LoadIconTexture();
+    }
+
+    void OpenUi() => showUi = true;
+
+    void OnCommand(string command, string args)
+    {
+        switch (args.Trim().ToLowerInvariant())
+        {
+            case "play": StartGame(); break;
+            case "pause": PauseGame(); break;
+            case "resume": ResumeGame(); break;
+            case "stop": StopGame(); break;
+            default: showUi = !showUi; break;
+        }
+    }
+
+    void LoadIconTexture()
+    {
+        Task.Run(async () =>
+        {
+            try
+            {
+                var path = Path.Combine(pi.AssemblyLocation.DirectoryName ?? "", "pause_icon.png");
+                if (!File.Exists(path)) return;
+                var bytes = File.ReadAllBytes(path);
+                iconTexPending = await textures.CreateFromImageAsync(bytes);
+            }
+            catch (Exception e) { log.Warning(e, "EorzeasGBAdvance: nao consegui carregar o icone de pausa"); }
+        });
     }
 
     // ---------- Instalacao do emulador (primeira vez / nova versao) ----------
@@ -266,9 +470,9 @@ end)
             bool upToDate = !force && File.Exists(MgbaExe) && File.Exists(marker) && File.ReadAllText(marker).Trim() == EmuVersion;
             if (!upToDate)
             {
-                emuStatus = "Instalando o mGBA " + EmuVersion + " (so na primeira vez)...";
+                emuStatus = Loc.T("st_emu_installing", EmuVersion);
                 var zip = Path.Combine(pi.AssemblyLocation.DirectoryName ?? "", "mGBA-" + EmuVersion + "-win32.zip");
-                if (!File.Exists(zip)) throw new FileNotFoundException("Arquivo do mGBA nao encontrado dentro do plugin: " + zip);
+                if (!File.Exists(zip)) throw new FileNotFoundException(Loc.T("err_zip_missing", zip));
                 Directory.CreateDirectory(EmuDir);
                 ZipFile.ExtractToDirectory(zip, EmuDir, true);
                 var lic = Path.Combine(pi.AssemblyLocation.DirectoryName ?? "", "mGBA-LICENSE.txt");
@@ -276,28 +480,63 @@ end)
                 File.WriteAllText(marker, EmuVersion);
             }
             emuReady = File.Exists(MgbaExe);
-            emuStatus = emuReady ? "mGBA " + EmuVersion + " pronto." : "Erro: mGBA.exe nao foi encontrado depois da instalacao.";
+            emuStatus = emuReady ? Loc.T("st_emu_ready", EmuVersion) : Loc.T("err_no_exe");
+            ReadMgbaControls();
         }
         catch (Exception e)
         {
             log.Error(e, "EorzeasGBAdvance: falha ao instalar o mGBA");
-            emuStatus = "Erro ao instalar o mGBA: " + e.Message;
+            emuStatus = Loc.T("st_emu_error", e.Message);
         }
         finally { emuExtracting = false; }
     }
 
-    void OpenUi() => showUi = true;
-
-    void OnCommand(string command, string args)
+    // Reinstala o mGBA e restaura as configuracoes basicas (mantem jogos, saves, estados e o idioma)
+    void ReinstallAll()
     {
-        switch (args.Trim().ToLowerInvariant())
+        if (reinstalling) return;
+        reinstalling = true;
+        Task.Run(() =>
         {
-            case "play": StartGame(); break;
-            case "pause": PauseGame(); break;
-            case "resume": ResumeGame(); break;
-            case "stop": StopGame(); break;
-            default: showUi = !showUi; break;
+            try
+            {
+                emuStatus = Loc.T("st_reinstalling");
+                if (active || busy) { active = false; paused = false; ShutdownCore(false); }
+                cfg.ResetKeepLanguage();
+                pi.SavePluginConfig(cfg);
+                romInputInit = false;
+                if (Directory.Exists(EmuDir))
+                {
+                    foreach (var entry in Directory.EnumerateFileSystemEntries(EmuDir).ToList())
+                    {
+                        var n = Path.GetFileName(entry);
+                        if (n.Equals("states", StringComparison.OrdinalIgnoreCase) || n.Equals("saves", StringComparison.OrdinalIgnoreCase)) continue;
+                        try { if (Directory.Exists(entry)) Directory.Delete(entry, true); else File.Delete(entry); } catch { }
+                    }
+                }
+                emuExtracting = false;
+                EnsureEmulator(true);
+                if (emuReady) emuStatus = Loc.T("st_reinstalled");
+            }
+            catch (Exception e) { log.Error(e, "EorzeasGBAdvance: falha ao reinstalar"); emuStatus = Loc.T("st_error", e.Message); }
+            finally { reinstalling = false; }
+        });
+    }
+
+    void InstallDotNet()
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                Arguments = "/k \"winget install --id Microsoft.DotNet.SDK.10 -e --accept-package-agreements --accept-source-agreements\"",
+                UseShellExecute = true
+            };
+            Process.Start(psi);
+            settingsMsg = Loc.T("set_dotnet_started");
         }
+        catch (Exception e) { settingsMsg = e.Message; }
     }
 
     // ---------- Gancho do Alt+Tab ----------
@@ -348,49 +587,68 @@ end)
     {
         if (active || busy) return;
         var roms = Roms();
-        if (!emuReady || !File.Exists(MgbaExe)) { status = "O mGBA ainda nao esta instalado. " + emuStatus; return; }
-        if (roms.Count == 0) { status = "Nenhuma ROM encontrada. Coloque seus jogos na pasta de ROMs (botao 'Abrir pasta de ROMs')."; return; }
-        busy = true; status = "Abrindo...";
+        if (!emuReady || !File.Exists(MgbaExe)) { status = Loc.T("st_emu_not_ready", emuStatus); return; }
+        if (roms.Count == 0) { status = Loc.T("st_no_roms"); return; }
+        ReadMgbaControls();
+        busy = true; status = Loc.T("st_opening");
         var rom = roms[((romIndex % roms.Count) + roms.Count) % roms.Count];
         Task.Run(() =>
         {
             try { StartCore(rom); }
-            catch (Exception e) { log.Error(e, "FFEmu: falha ao iniciar"); status = "Erro: " + e.Message; ShutdownCore(false); }
+            catch (Exception e) { log.Error(e, "EorzeasGBAdvance: falha ao iniciar"); status = Loc.T("st_error", e.Message); ShutdownCore(false); }
             finally { busy = false; }
         });
     }
 
+    // ESC: pausa silenciosa. A TV some, o emulador e mutado e um icone aparece no canto da tela.
     void PauseGame()
     {
         if (!active || paused || busy) return;
+        pauseView = PauseView.Icon;
         paused = true;
         lastMask = 0;
         Send("K 0");
         Send("P");
+        ApplyVolume(); // muta
         Interlocked.Exchange(ref blockUntil, Environment.TickCount64 + 400);
-        status = "PAUSADO. Controles devolvidos ao FF14. Para voltar: tecla Pause/Break, Voltar+Start no controle, botao Retomar ou /gba resume.";
+        status = Loc.T("st_paused");
+    }
+
+    void OpenPausedTv()
+    {
+        if (!active || !paused) return;
+        pauseView = PauseView.Tv;
+        status = Loc.T("st_paused_tv");
+    }
+
+    void MinimizeToIcon()
+    {
+        if (!active || !paused) return;
+        pauseView = PauseView.Icon;
+        status = Loc.T("st_paused");
     }
 
     void ResumeGame()
     {
         if (!active || !paused) return;
-        escWasDown = true; padComboWas = true; resumeWas = true;
+        escWasDown = true; resumeWas = true;
         lastMask = -1;
         Send("U");
         paused = false;
+        ApplyVolume(); // desmuta
         emoteRequested = true;
-        status = "Jogando: " + Path.GetFileName(currentRom);
+        status = Loc.T("st_playing", Path.GetFileName(currentRom));
     }
 
     void StopGame()
     {
         if (!active || busy) return;
-        active = false; paused = false; busy = true; status = "Salvando e fechando...";
+        active = false; paused = false; busy = true; status = Loc.T("st_saving");
         Task.Run(() =>
         {
             ShutdownCore(true);
             Interlocked.Exchange(ref blockUntil, Environment.TickCount64 + 400);
-            busy = false; status = "Parado.";
+            busy = false; status = Loc.T("st_stopped");
         });
     }
 
@@ -403,7 +661,7 @@ end)
         romIndex = (romIndex + 1) % roms.Count;
         var rom = roms[romIndex];
         currentRom = rom;
-        status = "Trocando para: " + Path.GetFileName(rom);
+        status = Loc.T("st_switching", Path.GetFileName(rom));
         Task.Run(() =>
         {
             try
@@ -414,19 +672,16 @@ end)
                 while (!saved && sw.ElapsedMilliseconds < 2500) Thread.Sleep(25);
                 Thread.Sleep(200);
                 Send("R " + rom.Replace('\\', '/'));
-                status = "Jogando: " + Path.GetFileName(rom);
+                status = Loc.T("st_playing", Path.GetFileName(rom));
             }
-            catch (Exception e) { log.Error(e, "FFEmu: falha ao trocar"); status = "Erro: " + e.Message; }
+            catch (Exception e) { log.Error(e, "EorzeasGBAdvance: falha ao trocar"); status = Loc.T("st_error", e.Message); }
             finally { busy = false; }
         });
     }
 
     const int BridgePort = 52013;
 
-    string BridgePath()
-    {
-        return Path.Combine(EmuDir, "GBA_ponte.lua");
-    }
+    string BridgePath() => Path.Combine(EmuDir, "GBA_ponte.lua");
 
     void WriteBridge()
     {
@@ -449,19 +704,19 @@ end)
             FileName = MgbaExe,
             Arguments = $"\"{rom}\"",
             UseShellExecute = true,
-            WorkingDirectory = Path.GetDirectoryName(MgbaExe) ?? ""
+            WorkingDirectory = EmuDir
         };
-        proc = Process.Start(psi) ?? throw new Exception("Nao consegui abrir o mGBA.");
+        proc = Process.Start(psi) ?? throw new Exception(Loc.T("err_open_fail"));
         var running = proc;
 
-        status = "PASSO NECESSARIO: no mGBA, menu Ferramentas (Tools) > Scripting > Arquivo (File) > Carregar script, e escolha o arquivo GBA_ponte.lua. O caminho ja foi copiado: cole com Ctrl+V. (" + luaPath + ")";
+        status = Loc.T("st_script_step", luaPath);
         copyPathRequested = true;
 
         var wait = Stopwatch.StartNew();
         while (client == null)
         {
             if (running.HasExited)
-                throw new Exception("O mGBA foi fechado antes de carregar o script.");
+                throw new Exception(Loc.T("err_closed_before"));
             try
             {
                 var t = new TcpClient();
@@ -470,7 +725,7 @@ end)
             }
             catch { Thread.Sleep(500); }
             if (client == null && wait.Elapsed.TotalSeconds > 300)
-                throw new Exception("Tempo esgotado esperando o script do mGBA.");
+                throw new Exception(Loc.T("err_timeout"));
         }
         stream = client.GetStream();
         var s = stream;
@@ -480,9 +735,10 @@ end)
         HideEmulator();
         SetForegroundWindow(Process.GetCurrentProcess().MainWindowHandle);
 
-        lastMask = -1; escWasDown = true; padComboWas = true; resumeWas = true; frameReady = false; paused = false;
+        lastMask = -1; escWasDown = true; resumeWas = true; frameReady = false; paused = false;
         active = true; emoteRequested = true;
-        status = "Jogando: " + Path.GetFileName(rom);
+        ApplyVolume();
+        status = Loc.T("st_playing", Path.GetFileName(rom));
     }
 
     // ---------- Esconder o mGBA perto do relogio ----------
@@ -498,7 +754,7 @@ end)
                 windowsShown = false;
                 var ico = Path.Combine(pi.AssemblyLocation.DirectoryName ?? "", "tray.ico");
                 tray?.Dispose();
-                tray = new TrayIcon("Eorzeas GBAdvance - mGBA (clique para mostrar/esconder)", ico, ToggleEmulatorWindows);
+                tray = new TrayIcon("Eorzeas GBAdvance - mGBA", ico, ToggleEmulatorWindows);
             }
             else
             {
@@ -579,36 +835,6 @@ end)
         proc = null; client = null; stream = null;
     }
 
-    // ---------- Controle (XInput) ----------
-    bool ReadPad(out int mask, out bool combo)
-    {
-        mask = 0; combo = false;
-        if (!cfg.UsePad) return false;
-        try
-        {
-            for (uint i = 0; i < 4; i++)
-            {
-                if (XInputGetState(i, out var st) != 0) continue;
-                var g = st.Gamepad;
-                int b = g.wButtons;
-                bool back = (b & 0x20) != 0, start = (b & 0x10) != 0;
-                combo = back && start;
-                if (!combo) { if (back) mask |= 4; if (start) mask |= 8; }
-                if ((b & 0x2000) != 0 || (b & 0x8000) != 0) mask |= 1;   // B ou Y -> A
-                if ((b & 0x1000) != 0 || (b & 0x4000) != 0) mask |= 2;   // A ou X -> B
-                if ((b & 0x08) != 0 || g.sThumbLX > 12000) mask |= 16;
-                if ((b & 0x04) != 0 || g.sThumbLX < -12000) mask |= 32;
-                if ((b & 0x01) != 0 || g.sThumbLY > 12000) mask |= 64;
-                if ((b & 0x02) != 0 || g.sThumbLY < -12000) mask |= 128;
-                if ((b & 0x200) != 0 || g.bRightTrigger > 100) mask |= 256; // RB/RT -> R
-                if ((b & 0x100) != 0 || g.bLeftTrigger > 100) mask |= 512;  // LB/LT -> L
-                return true;
-            }
-        }
-        catch { }
-        return false;
-    }
-
     // ---------- Loop do jogo (a cada frame do FF14) ----------
     void OnUpdate(IFramework _)
     {
@@ -617,54 +843,69 @@ end)
             emoteRequested = false;
             if (cfg.UseEmote && active && !paused)
             {
-                try { ChatSender.Send(cfg.EmoteCommand); } catch (Exception e) { log.Warning(e, "FFEmu: emote falhou"); }
+                try { ChatSender.Send(cfg.EmoteCommand); } catch (Exception e) { log.Warning(e, "EorzeasGBAdvance: emote falhou"); }
             }
         }
 
         if (!active && !Locked) return;
 
+        bool typing = false;
         if (active)
         {
-            if (proc == null || proc.HasExited) { active = false; paused = false; status = "O mGBA foi fechado."; ShutdownCore(false); return; }
+            try { typing = ChatInput.IsTyping(); } catch { typing = false; }
+
+            if (proc == null || proc.HasExited)
+            {
+                active = false; paused = false; status = Loc.T("st_emu_closed"); ShutdownCore(false); return;
+            }
             if (frameReady && !loading) LoadFrame();
 
             bool fg = GameIsForeground();
             long nowMs = Environment.TickCount64;
-            if (!paused && fg) HandleVolumeKeys(nowMs);
+            bool esc = Down(VK_ESCAPE);
+            bool escEdge = esc && !escWasDown; escWasDown = esc;
+
+            if (!paused && fg && !typing) HandleVolumeKeys(nowMs);
             if (nowMs - lastVolApply > 2000) { lastVolApply = nowMs; ApplyVolume(); }
-            int padMask = 0; bool combo = false;
-            if (fg) ReadPad(out padMask, out combo);
-            bool comboEdge = combo && !padComboWas; padComboWas = combo;
 
             if (!paused)
             {
                 if (switchRequested) { switchRequested = false; SwitchGame(); }
 
-                if (fg)
+                if (fg && !typing)
                 {
-                    bool esc = Down(VK_ESCAPE);
-                    bool escEdge = esc && !escWasDown; escWasDown = esc;
-                    if (escEdge || comboEdge) PauseGame();
+                    if (escEdge) PauseGame();
                     else
                     {
-                        int mask = padMask;
-                        foreach (var (vk, bit) in KeyMap) if (Down(vk)) mask |= bit;
+                        int mask = 0;
+                        foreach (var (_, bit) in GbaButtons)
+                            if (kbKeys.TryGetValue(bit, out var list))
+                                foreach (var vk in list)
+                                    if (Down(vk)) { mask |= bit; break; }
                         if (mask != lastMask) { lastMask = mask; Send("K " + mask); }
                     }
                 }
                 else if (lastMask != 0) { lastMask = 0; Send("K 0"); }
             }
-            else if (fg)
+            else if (fg && !typing)
             {
                 bool rk = Down(VK_PAUSE);
                 bool rkEdge = rk && !resumeWas; resumeWas = rk;
-                if (rkEdge || comboEdge) ResumeGame();
+                if (rkEdge) ResumeGame();
             }
         }
 
-        // Bloqueia o personagem enquanto joga: zera todas as teclas para o FF14
-        if (Locked)
-            foreach (var vk in keys.GetValidVirtualKeys()) keys[vk] = false;
+        // Bloqueia o personagem enquanto joga: zera as teclas para o FF14.
+        // Quando o jogador esta digitando no chat, nada e bloqueado nem enviado ao emulador.
+        if (Locked && !typing)
+        {
+            bool enterBound = kbKeys.Values.Any(l => l.Contains(0x0D));
+            foreach (var vk in keys.GetValidVirtualKeys())
+            {
+                if ((int)vk == 0x0D && !enterBound) continue; // Enter livre para abrir o chat
+                keys[vk] = false;
+            }
+        }
     }
 
     // ---------- Volume (teclas + e -) ----------
@@ -686,19 +927,25 @@ end)
         ApplyVolume();
     }
 
+    // Aplica o volume no mGBA (zero quando o jogo esta pausado)
     void ApplyVolume()
     {
         var p = proc;
-        if (p == null || volBusy) return;
+        if (p == null) return;
+        if (volBusy) { volPending = true; return; }
         int pid;
         try { pid = p.Id; } catch { return; }
-        float v = cfg.Volume;
+        float v = paused ? 0f : cfg.Volume;
         volBusy = true;
         Task.Run(() =>
         {
             try { AppVolume.Set(pid, v); }
-            catch (Exception e) { log.Debug(e, "FFEmu: volume"); }
-            finally { volBusy = false; }
+            catch (Exception e) { log.Debug(e, "EorzeasGBAdvance: volume"); }
+            finally
+            {
+                volBusy = false;
+                if (volPending) { volPending = false; ApplyVolume(); }
+            }
         });
     }
 
@@ -725,7 +972,18 @@ end)
     void Draw()
     {
         if (copyPathRequested) { copyPathRequested = false; try { ImGui.SetClipboardText(BridgePath()); } catch { } }
+
+        var ip = Interlocked.Exchange(ref iconTexPending, null);
+        if (ip != null) { iconTex?.Dispose(); iconTex = ip; }
+
         DrawWorldScreen();
+
+        if (active && paused)
+        {
+            if (pauseView == PauseView.Icon) DrawPauseIcon();
+            else DrawPauseBar();
+        }
+
         if (active && Environment.TickCount64 < showVolUntil)
         {
             var disp = ImGui.GetIO().DisplaySize;
@@ -741,6 +999,7 @@ end)
         if (p != null) { current?.Dispose(); current = p; }
         var tex = current;
         if (!active || tex == null) return;
+        if (paused && pauseView == PauseView.Icon) return; // pausa silenciosa: so o icone aparece
 
         var me = objects.LocalPlayer;
         if (me == null) return;
@@ -819,33 +1078,125 @@ end)
         Strip(cx - hw, bottom, cx + hw, disp.Y);
     }
 
+    // Icone de pausa: arraste para mover, um clique abre a tela pausada. Tem uma animacao leve para lembrar.
+    void DrawPauseIcon()
+    {
+        var tex = iconTex;
+        if (tex == null) return;
+        var io = ImGui.GetIO();
+        var disp = io.DisplaySize;
+        const float w = 86f, h = 55f, pad = 14f;
+        if (cfg.IconX < 0f || cfg.IconY < 0f) { cfg.IconX = 28f; cfg.IconY = disp.Y - h - 110f; }
+        cfg.IconX = Math.Clamp(cfg.IconX, 0f, Math.Max(0f, disp.X - w - pad * 2));
+        cfg.IconY = Math.Clamp(cfg.IconY, 0f, Math.Max(0f, disp.Y - h - pad * 2));
+
+        ImGui.SetNextWindowPos(new Vector2(cfg.IconX, cfg.IconY), ImGuiCond.Always);
+        ImGui.SetNextWindowSize(new Vector2(w + pad * 2, h + pad * 2), ImGuiCond.Always);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
+        var flags = ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.NoBackground | ImGuiWindowFlags.NoSavedSettings
+                    | ImGuiWindowFlags.NoFocusOnAppearing | ImGuiWindowFlags.NoNav | ImGuiWindowFlags.NoMove;
+        bool open = ImGui.Begin("##egba_pauseicon", flags);
+        ImGui.PopStyleVar();
+        if (open)
+        {
+            ImGui.SetCursorPos(new Vector2(pad, pad));
+            ImGui.InvisibleButton("##egba_iconbtn", new Vector2(w, h));
+            bool hovered = ImGui.IsItemHovered();
+            if (ImGui.IsItemActive() && ImGui.IsMouseDragging(ImGuiMouseButton.Left, 3f))
+            {
+                iconDragging = true;
+                cfg.IconX += io.MouseDelta.X;
+                cfg.IconY += io.MouseDelta.Y;
+            }
+            if (ImGui.IsItemDeactivated())
+            {
+                if (iconDragging) { iconDragging = false; pi.SavePluginConfig(cfg); }
+                else OpenPausedTv();
+            }
+            if (hovered && !iconDragging) ImGui.SetTooltip(Loc.T("icon_tip"));
+
+            // animacao leve: balanca devagar e, de tempos em tempos, um pequeno "pulso" com um halo
+            var dl = ImGui.GetWindowDrawList();
+            var wp = ImGui.GetWindowPos();
+            float t = (float)ImGui.GetTime();
+            float bob = MathF.Sin(t * 2f * MathF.PI / 3.4f) * 2.6f;
+            float cyc = t % 13f;
+            float ping = cyc < 1.0f ? cyc : -1f;
+            float scale = 1f + (ping >= 0f ? 0.09f * MathF.Sin(ping * MathF.PI) : 0f) + (hovered ? 0.05f : 0f);
+            var c = wp + new Vector2(pad + w / 2f, pad + h / 2f + bob);
+            var half = new Vector2(w * scale / 2f, h * scale / 2f);
+            if (ping >= 0f)
+            {
+                uint alpha = (uint)((1f - ping) * 120f);
+                uint col = (alpha << 24) | 0x0078D6FFu; // dourado suave (ABGR)
+                dl.AddCircle(c, w * 0.52f + ping * 20f, col, 48, 2.5f);
+            }
+            dl.AddImage(tex.Handle, c - half, c + half, new Vector2(0, 0), new Vector2(1, 1), 0xFFFFFFFFu);
+        }
+        ImGui.End();
+    }
+
+    // Barra pequena quando a tela pausada esta aberta
+    void DrawPauseBar()
+    {
+        var disp = ImGui.GetIO().DisplaySize;
+        ImGui.SetNextWindowPos(new Vector2(disp.X / 2f, 26f), ImGuiCond.Always, new Vector2(0.5f, 0f));
+        var flags = ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoSavedSettings
+                    | ImGuiWindowFlags.NoFocusOnAppearing | ImGuiWindowFlags.NoNav | ImGuiWindowFlags.NoMove;
+        if (ImGui.Begin("##egba_pausebar", flags))
+        {
+            ImGui.TextColored(new Vector4(1f, 0.85f, 0.45f, 1f), Loc.T("bar_paused"));
+            ImGui.SameLine();
+            if (ImGui.Button(Loc.T("btn_resume"))) ResumeGame();
+            ImGui.SameLine();
+            if (ImGui.Button(Loc.T("btn_minimize"))) MinimizeToIcon();
+        }
+        ImGui.End();
+    }
+
+    // ---------- Janela do plugin (abas) ----------
     void DrawSettings()
     {
-        ImGui.SetNextWindowSize(new Vector2(560, 620), ImGuiCond.FirstUseEver);
-        if (!ImGui.Begin("Eorzeas GBAdvance v1.0 - Lirou Chiken", ref showUi)) { ImGui.End(); return; }
+        ImGui.SetNextWindowSize(new Vector2(620, 680), ImGuiCond.FirstUseEver);
+        if (!ImGui.Begin("Eorzeas GBAdvance v" + PluginVersion + " - Lirou Chiken", ref showUi)) { ImGui.End(); return; }
 
         bool save = false;
+        if (ImGui.BeginTabBar("##egba_tabs"))
+        {
+            if (ImGui.BeginTabItem(Loc.T("tab_play"))) { DrawTabPlay(ref save); ImGui.EndTabItem(); }
+            if (ImGui.BeginTabItem(Loc.T("tab_settings"))) { DrawTabSettings(ref save); ImGui.EndTabItem(); }
+            if (ImGui.BeginTabItem(Loc.T("tab_language"))) { DrawTabLanguage(ref save); ImGui.EndTabItem(); }
+            if (ImGui.BeginTabItem(Loc.T("tab_credits"))) { Credits.Draw(); ImGui.EndTabItem(); }
+            ImGui.EndTabBar();
+        }
 
-        ImGui.TextWrapped("Pasta de ROMs: " + RomDir);
-        if (ImGui.Button("Abrir pasta de ROMs"))
+        if (save) pi.SavePluginConfig(cfg);
+        ImGui.End();
+    }
+
+    void DrawTabPlay(ref bool save)
+    {
+        var gold = new Vector4(1f, 0.85f, 0.45f, 1f);
+        ImGui.TextColored(gold, Loc.T("notice_hud"));
+        ImGui.Separator();
+
+        ImGui.TextWrapped(Loc.T("rom_folder", RomDir));
+        if (ImGui.Button(Loc.T("open_roms")))
         {
             try { Directory.CreateDirectory(RomDir); Process.Start(new ProcessStartInfo { FileName = RomDir, UseShellExecute = true }); } catch { }
         }
-        ImGui.SameLine();
-        if (ImGui.Button("Reinstalar mGBA")) Task.Run(() => EnsureEmulator(true));
         if (emuStatus.Length > 0) ImGui.TextWrapped(emuStatus);
-        ImGui.Separator();
 
         var roms = Roms();
-        var label = roms.Count == 0 ? "(nenhuma ROM)" : Path.GetFileName(roms[((romIndex % roms.Count) + roms.Count) % roms.Count]);
-        if (ImGui.BeginCombo("Jogo", label))
+        var label = roms.Count == 0 ? Loc.T("no_rom") : Path.GetFileName(roms[((romIndex % roms.Count) + roms.Count) % roms.Count]);
+        if (ImGui.BeginCombo(Loc.T("game"), label))
         {
             for (int i = 0; i < roms.Count; i++)
                 if (ImGui.Selectable(Path.GetFileName(roms[i]), i == romIndex)) romIndex = i;
             ImGui.EndCombo();
         }
 
-        ImGui.Text("Tamanho da tela:");
+        ImGui.Text(Loc.T("screen_size"));
         foreach (var n in new[] { 14, 17, 22, 55 })
         {
             ImGui.SameLine();
@@ -853,51 +1204,119 @@ end)
         }
 
         var dist = cfg.Distance;
-        if (ImGui.SliderFloat("Distancia", ref dist, 0.5f, 8f)) { cfg.Distance = dist; save = true; }
+        if (ImGui.SliderFloat(Loc.T("distance"), ref dist, 0.5f, 8f)) { cfg.Distance = dist; save = true; }
         var hgt = cfg.Height;
-        if (ImGui.SliderFloat("Altura", ref hgt, 0f, 4f)) { cfg.Height = hgt; save = true; }
-        var flip = cfg.FlipSide;
-        if (ImGui.Checkbox("Inverter lado (se a tela aparecer atras do personagem)", ref flip)) { cfg.FlipSide = flip; save = true; }
-        var occ = cfg.Occlusion;
-        if (ImGui.Checkbox("Personagem na frente da tela (oclusao aproximada)", ref occ)) { cfg.Occlusion = occ; save = true; }
-        var useEmote = cfg.UseEmote;
-        if (ImGui.Checkbox("Usar emote enquanto joga", ref useEmote)) { cfg.UseEmote = useEmote; save = true; }
-        var emote = cfg.EmoteCommand;
-        if (ImGui.InputText("Comando do emote", ref emote, 40)) { cfg.EmoteCommand = emote; save = true; }
+        if (ImGui.SliderFloat(Loc.T("height"), ref hgt, 0f, 4f)) { cfg.Height = hgt; save = true; }
         float vol = cfg.Volume * 100f;
-        if (ImGui.SliderFloat("Volume do emulador (%)", ref vol, 0f, 100f)) { cfg.Volume = MathF.Round(vol) / 100f; save = true; ApplyVolume(); }
+        if (ImGui.SliderFloat(Loc.T("volume"), ref vol, 0f, 100f)) { cfg.Volume = MathF.Round(vol) / 100f; save = true; ApplyVolume(); }
+
+        var flip = cfg.FlipSide;
+        if (ImGui.Checkbox(Loc.T("flip"), ref flip)) { cfg.FlipSide = flip; save = true; }
+        var occ = cfg.Occlusion;
+        if (ImGui.Checkbox(Loc.T("occlusion"), ref occ)) { cfg.Occlusion = occ; save = true; }
+        var useEmote = cfg.UseEmote;
+        if (ImGui.Checkbox(Loc.T("use_emote"), ref useEmote)) { cfg.UseEmote = useEmote; save = true; }
+        var emote = cfg.EmoteCommand;
+        if (ImGui.InputText(Loc.T("emote_cmd"), ref emote, 40)) { cfg.EmoteCommand = emote; save = true; }
         var tryHide = cfg.HideToTray;
-        if (ImGui.Checkbox("Esconder o mGBA perto do relogio (bandeja do sistema)", ref tryHide)) { cfg.HideToTray = tryHide; save = true; }
-        var usePad = cfg.UsePad;
-        if (ImGui.Checkbox("Usar controle (Xbox/XInput)", ref usePad)) { cfg.UsePad = usePad; save = true; }
+        if (ImGui.Checkbox(Loc.T("hide_tray"), ref tryHide)) { cfg.HideToTray = tryHide; save = true; }
 
         ImGui.Separator();
-        if (ImGui.Button("Jogar")) StartGame();
+        if (ImGui.Button(Loc.T("btn_play"))) StartGame();
         ImGui.SameLine();
-        if (ImGui.Button(paused ? "Retomar" : "Pausar")) { if (paused) ResumeGame(); else PauseGame(); }
+        if (ImGui.Button(paused ? Loc.T("btn_resume") : Loc.T("btn_pause"))) { if (paused) ResumeGame(); else PauseGame(); }
         ImGui.SameLine();
-        if (ImGui.Button("Salvar e fechar")) StopGame();
+        if (ImGui.Button(Loc.T("btn_save_close"))) StopGame();
         ImGui.SameLine();
-        if (ImGui.Button("Copiar caminho do script")) copyPathRequested = true;
-        ImGui.TextWrapped("Status: " + status);
-        ImGui.Separator();
-        ImGui.TextWrapped("Teclado: setas = direcional | X = A | Z = B | Enter = Start | Backspace = Select | Q = L | E = R");
-        ImGui.TextWrapped("Controle: direcional/analogico esquerdo | B,Y = A | A,X = B | LB/LT = L | RB/RT = R | Start | Voltar = Select");
-        ImGui.TextWrapped("Volume: teclas + e - enquanto joga (do teclado numerico ou da linha de cima).");
-        ImGui.TextWrapped("ESC (ou Voltar+Start no controle) = PAUSA e devolve os controles ao FF14. Pause/Break (ou Voltar+Start) = retoma.");
-        ImGui.TextWrapped("Alt+Tab = proximo jogo da pasta | Salvar e fechar = salva o estado e fecha o mGBA");
-        ImGui.TextWrapped("O mGBA fica escondido na bandeja do sistema (perto do relogio): clique no icone para mostrar ou esconder.");
+        if (ImGui.Button(Loc.T("btn_copy_script"))) copyPathRequested = true;
+        ImGui.TextWrapped(Loc.T("status", status));
 
         ImGui.Separator();
-        if (ImGui.CollapsingHeader("Créditos / Credits / クレジット / Danksagung / Crédits"))
+        ImGui.TextColored(gold, Loc.T("controls_header"));
+        ImGui.TextWrapped(ControlsSummary());
+        if (!controlsFromFile) ImGui.TextWrapped(Loc.T("controls_default"));
+        ImGui.TextWrapped(Loc.T("controls_hint"));
+        if (ImGui.Button(Loc.T("btn_reload_controls"))) ReadMgbaControls();
+        ImGui.Spacing();
+        ImGui.TextWrapped(Loc.T("help_pad"));
+        ImGui.TextWrapped(Loc.T("help_pause"));
+        ImGui.TextWrapped(Loc.T("help_chat"));
+        ImGui.TextWrapped(Loc.T("help_volume"));
+        ImGui.TextWrapped(Loc.T("help_alttab"));
+        ImGui.TextWrapped(Loc.T("help_tray"));
+    }
+
+    void DrawTabSettings(ref bool save)
+    {
+        var gold = new Vector4(1f, 0.85f, 0.45f, 1f);
+
+        // pasta raiz das ROMs
+        ImGui.TextColored(gold, Loc.T("set_rom_root"));
+        if (!romInputInit) { romInput = RomDir; romInputInit = true; }
+        ImGui.InputText("##romroot", ref romInput, 260);
+        if (ImGui.Button(Loc.T("set_apply")))
         {
-            int lang = cfg.Language;
-            Credits.Draw(ref lang);
-            if (lang != cfg.Language) { cfg.Language = lang; save = true; }
+            try
+            {
+                var pth = romInput.Trim();
+                if (pth.Length > 0)
+                {
+                    Directory.CreateDirectory(pth);
+                    cfg.RomFolder = pth; save = true; romIndex = 0;
+                    settingsMsg = Loc.T("set_rom_ok");
+                }
+            }
+            catch (Exception e) { settingsMsg = e.Message; }
+        }
+        ImGui.SameLine();
+        if (ImGui.Button(Loc.T("set_default")))
+        {
+            try
+            {
+                cfg.RomFolder = ""; save = true; romIndex = 0;
+                romInput = RomDir; Directory.CreateDirectory(RomDir);
+                settingsMsg = Loc.T("set_rom_ok");
+            }
+            catch (Exception e) { settingsMsg = e.Message; }
+        }
+        ImGui.SameLine();
+        if (ImGui.Button(Loc.T("open_roms")))
+        {
+            try { Directory.CreateDirectory(RomDir); Process.Start(new ProcessStartInfo { FileName = RomDir, UseShellExecute = true }); } catch { }
         }
 
-        if (save) pi.SavePluginConfig(cfg);
-        ImGui.End();
+        ImGui.Separator();
+        ImGui.TextColored(gold, Loc.T("set_dotnet_title"));
+        ImGui.TextWrapped(Loc.T("set_dotnet_desc"));
+        if (ImGui.Button(Loc.T("set_dotnet_btn"))) InstallDotNet();
+
+        ImGui.Separator();
+        ImGui.TextColored(gold, Loc.T("set_reinstall_title"));
+        ImGui.TextWrapped(Loc.T("set_reinstall_desc"));
+        bool armed = Environment.TickCount64 < reinstallArmedUntil;
+        if (ImGui.Button(armed ? Loc.T("set_reinstall_confirm") : Loc.T("set_reinstall_btn")))
+        {
+            if (armed) { reinstallArmedUntil = 0; ReinstallAll(); }
+            else reinstallArmedUntil = Environment.TickCount64 + 5000;
+        }
+
+        if (emuStatus.Length > 0) { ImGui.Spacing(); ImGui.TextWrapped(emuStatus); }
+        if (settingsMsg.Length > 0) ImGui.TextWrapped(settingsMsg);
+    }
+
+    void DrawTabLanguage(ref bool save)
+    {
+        ImGui.TextColored(new Vector4(1f, 0.85f, 0.45f, 1f), Loc.T("lang_title"));
+        for (int i = 0; i < Loc.LangNames.Length; i++)
+        {
+            if (ImGui.RadioButton(Loc.LangNames[i], Loc.Lang == i))
+            {
+                Loc.Lang = i; cfg.Language = i; save = true;
+                status = Loc.T("st_stopped");
+            }
+        }
+        ImGui.Spacing();
+        ImGui.TextWrapped(Loc.T("lang_note"));
     }
 
     public void Dispose()
@@ -913,7 +1332,9 @@ end)
         if (hookThreadId != 0) PostThreadMessage(hookThreadId, 0x0012, IntPtr.Zero, IntPtr.Zero);
 
         current?.Dispose();
+        iconTex?.Dispose();
         Interlocked.Exchange(ref pending, null)?.Dispose();
+        Interlocked.Exchange(ref iconTexPending, null)?.Dispose();
         try { tray?.Dispose(); } catch { }
         pi.SavePluginConfig(cfg);
     }

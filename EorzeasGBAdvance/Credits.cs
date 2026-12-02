@@ -148,15 +148,10 @@ internal static class Credits
         },
     };
 
-    public static void Draw(ref int lang)
+    public static void Draw()
     {
+        int lang = Loc.Lang;
         if (lang < 0 || lang >= Text.Length) lang = 0;
-        for (int i = 0; i < Names.Length; i++)
-        {
-            if (i > 0) ImGui.SameLine();
-            if (ImGui.RadioButton(Names[i], lang == i)) lang = i;
-        }
-        ImGui.Separator();
         foreach (var line in Text[lang])
         {
             if (line.Length == 0) ImGui.Spacing();
