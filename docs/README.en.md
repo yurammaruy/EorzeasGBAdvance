@@ -121,7 +121,7 @@ Because it is a **HUD**, not a solid object in the world. Use first person for t
 <details>
 <summary><b>Why do I need to load a script in mGBA?</b></summary>
 
-It is the way mGBA 0.10.5 offers to connect the emulator to the mod. It takes 10 seconds, once each time it opens.
+It is the way mGBA 0.10.5 offers to connect the emulator to the mod. It takes 10 seconds, once each time it opens. The mod already tries to load the script by itself if your mGBA accepts it (mGBA's change log indicates that development versions 0.11 and later will have that option).
 
 </details>
 

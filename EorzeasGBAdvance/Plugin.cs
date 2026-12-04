@@ -50,7 +50,7 @@ public class Configuration : IPluginConfiguration
 
 public sealed class Plugin : IDalamudPlugin
 {
-    const string PluginVersion = "1.1";
+    const string PluginVersion = "1.1.1";
 
     // ---------- Windows API ----------
     delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
@@ -187,19 +187,37 @@ end)
     Dictionary<int, List<int>> kbKeys = new();
     bool controlsFromFile;
 
-    // converte o codigo de tecla do Qt (usado pelo mGBA) para o codigo virtual de tecla do Windows
+    // converte o codigo de tecla do Qt (usado pelo mGBA) para o codigo virtual de tecla do Windows.
+    // O Qt guarda os modificadores junto do codigo: 0x20000000 = tecla do teclado numerico (keypad).
     static int QtToVk(int q)
     {
         if (q <= 0) return 0;
-        if (q >= 0x01000000)
+        bool keypad = (q & 0x20000000) != 0;
+        int k = q & 0x01FFFFFF; // tira os modificadores (Shift, Ctrl, Alt, Meta, Keypad)
+
+        if (keypad)
         {
-            switch (q)
+            if (k >= '0' && k <= '9') return 0x60 + (k - '0'); // Num0..Num9
+            switch (k)
+            {
+                case '*': return 0x6A;
+                case '+': return 0x6B;
+                case '-': return 0x6D;
+                case '.':
+                case ',': return 0x6E;
+                case '/': return 0x6F;
+            }
+        }
+
+        if (k >= 0x01000000)
+        {
+            switch (k)
             {
                 case 0x01000000: return 0x1B; // Esc
                 case 0x01000001: return 0x09; // Tab
                 case 0x01000003: return 0x08; // Backspace
                 case 0x01000004:
-                case 0x01000005: return 0x0D; // Return / Enter
+                case 0x01000005: return 0x0D; // Return / Enter (inclusive o Enter do teclado numerico)
                 case 0x01000006: return 0x2D; // Insert
                 case 0x01000007: return 0x2E; // Delete
                 case 0x01000010: return 0x24; // Home
@@ -214,13 +232,13 @@ end)
                 case 0x01000021: return 0x11; // Ctrl
                 case 0x01000023: return 0x12; // Alt
             }
-            if (q >= 0x01000030 && q <= 0x0100003B) return 0x70 + (q - 0x01000030); // F1..F12
+            if (k >= 0x01000030 && k <= 0x0100003B) return 0x70 + (k - 0x01000030); // F1..F12
             return 0;
         }
-        if (q >= 'A' && q <= 'Z') return q;
-        if (q >= 'a' && q <= 'z') return q - 32;
-        if (q >= '0' && q <= '9') return q;
-        switch (q)
+        if (k >= 'A' && k <= 'Z') return k;
+        if (k >= 'a' && k <= 'z') return k - 32;
+        if (k >= '0' && k <= '9') return k;
+        switch (k)
         {
             case ' ': return 0x20;
             case ',': return 0xBC;
@@ -242,6 +260,7 @@ end)
     {
         if (vk >= 0x41 && vk <= 0x5A) return ((char)vk).ToString();
         if (vk >= 0x30 && vk <= 0x39) return ((char)vk).ToString();
+        if (vk >= 0x60 && vk <= 0x69) return "Num" + (vk - 0x60);
         if (vk >= 0x70 && vk <= 0x7B) return "F" + (vk - 0x6F);
         switch (vk)
         {
@@ -263,6 +282,11 @@ end)
             case 0x23: return "End";
             case 0x21: return "PageUp";
             case 0x22: return "PageDown";
+            case 0x6A: return "Num*";
+            case 0x6B: return "Num+";
+            case 0x6D: return "Num-";
+            case 0x6E: return "Num.";
+            case 0x6F: return "Num/";
             case 0xBC: return ",";
             case 0xBE: return ".";
             case 0xBA: return ";";
@@ -693,26 +717,34 @@ end)
             .Replace("__FRAME__", framePath.Replace('\\', '/')));
     }
 
+    Process LaunchMgba(string rom, string luaPath, bool withScript)
+    {
+        var args = withScript ? $"--script \"{luaPath}\" \"{rom}\"" : $"\"{rom}\"";
+        var psi = new ProcessStartInfo
+        {
+            FileName = MgbaExe,
+            Arguments = args,
+            UseShellExecute = true,
+            WorkingDirectory = EmuDir
+        };
+        return Process.Start(psi) ?? throw new Exception(Loc.T("err_open_fail"));
+    }
+
     void StartCore(string rom)
     {
         WriteBridge();
         var luaPath = BridgePath();
         currentRom = rom;
 
-        var psi = new ProcessStartInfo
-        {
-            FileName = MgbaExe,
-            Arguments = $"\"{rom}\"",
-            UseShellExecute = true,
-            WorkingDirectory = EmuDir
-        };
-        proc = Process.Start(psi) ?? throw new Exception(Loc.T("err_open_fail"));
+        // Tenta abrir o mGBA ja com o script (versoes mais novas do mGBA aceitam --script).
+        // O mGBA 0.10.5 nao aceita e fecha na hora: nesse caso abrimos sem a opcao e o script e carregado a mao.
+        proc = LaunchMgba(rom, luaPath, true);
+        try { if (proc.WaitForExit(1500)) proc = LaunchMgba(rom, luaPath, false); } catch { }
         var running = proc;
-
-        status = Loc.T("st_script_step", luaPath);
-        copyPathRequested = true;
+        status = Loc.T("st_opening");
 
         var wait = Stopwatch.StartNew();
+        bool stepShown = false;
         while (client == null)
         {
             if (running.HasExited)
@@ -724,6 +756,12 @@ end)
                 client = t;
             }
             catch { Thread.Sleep(500); }
+            if (client == null && !stepShown && wait.Elapsed.TotalSeconds > 6)
+            {
+                stepShown = true;
+                status = Loc.T("st_script_step", luaPath);
+                copyPathRequested = true;
+            }
             if (client == null && wait.Elapsed.TotalSeconds > 300)
                 throw new Exception(Loc.T("err_timeout"));
         }
@@ -1078,15 +1116,17 @@ end)
         Strip(cx - hw, bottom, cx + hw, disp.Y);
     }
 
-    // Icone de pausa: arraste para mover, um clique abre a tela pausada. Tem uma animacao leve para lembrar.
+    // Icone de pausa: arraste para mover, um clique abre a tela pausada.
+    // Animacao bem suave (flutua devagar, pulso discreto) e uma aura translucida em volta, sem bordas bruscas.
+    float hoverAnim;
     void DrawPauseIcon()
     {
         var tex = iconTex;
         if (tex == null) return;
         var io = ImGui.GetIO();
         var disp = io.DisplaySize;
-        const float w = 86f, h = 55f, pad = 14f;
-        if (cfg.IconX < 0f || cfg.IconY < 0f) { cfg.IconX = 28f; cfg.IconY = disp.Y - h - 110f; }
+        const float w = 86f, h = 55f, pad = 40f;
+        if (cfg.IconX < 0f || cfg.IconY < 0f) { cfg.IconX = 20f; cfg.IconY = disp.Y - h - 130f; }
         cfg.IconX = Math.Clamp(cfg.IconX, 0f, Math.Max(0f, disp.X - w - pad * 2));
         cfg.IconY = Math.Clamp(cfg.IconY, 0f, Math.Max(0f, disp.Y - h - pad * 2));
 
@@ -1115,22 +1155,35 @@ end)
             }
             if (hovered && !iconDragging) ImGui.SetTooltip(Loc.T("icon_tip"));
 
-            // animacao leve: balanca devagar e, de tempos em tempos, um pequeno "pulso" com um halo
             var dl = ImGui.GetWindowDrawList();
             var wp = ImGui.GetWindowPos();
             float t = (float)ImGui.GetTime();
-            float bob = MathF.Sin(t * 2f * MathF.PI / 3.4f) * 2.6f;
-            float cyc = t % 13f;
-            float ping = cyc < 1.0f ? cyc : -1f;
-            float scale = 1f + (ping >= 0f ? 0.09f * MathF.Sin(ping * MathF.PI) : 0f) + (hovered ? 0.05f : 0f);
+
+            // movimentos suaves: flutuacao lenta + um "respiro" de escala bem discreto
+            hoverAnim += ((hovered ? 1f : 0f) - hoverAnim) * 0.12f;
+            float bob = MathF.Sin(t * 2f * MathF.PI / 4.6f) * 2.0f;
+            float breathe = 0.5f - 0.5f * MathF.Cos(t * 2f * MathF.PI / 7.0f);     // 0..1, devagar
+            float cyc = t % 14f;
+            float ping = cyc < 1.8f ? cyc / 1.8f : -1f;                             // pulso a cada 14 s
+            float pingE = ping >= 0f ? MathF.Pow(MathF.Sin(ping * MathF.PI), 2f) : 0f;
+            float scale = 1f + 0.018f * breathe + 0.05f * pingE + 0.04f * hoverAnim;
+
             var c = wp + new Vector2(pad + w / 2f, pad + h / 2f + bob);
             var half = new Vector2(w * scale / 2f, h * scale / 2f);
-            if (ping >= 0f)
+
+            // aura translucida em volta (varias camadas bem fracas, sem borda dura)
+            float glow = 0.75f + 0.25f * breathe + 0.45f * pingE + 0.25f * hoverAnim;
+            const int layers = 9;
+            for (int i = layers; i >= 1; i--)
             {
-                uint alpha = (uint)((1f - ping) * 120f);
-                uint col = (alpha << 24) | 0x0078D6FFu; // dourado suave (ABGR)
-                dl.AddCircle(c, w * 0.52f + ping * 20f, col, 48, 2.5f);
+                float f = i / (float)layers;                  // 1 = camada mais externa
+                float grow = 3.6f * i;
+                float a = 15f * glow * MathF.Pow(1f - f, 1.4f) + 1.5f * glow;
+                uint alpha = (uint)Math.Clamp(a, 0f, 60f);
+                uint col = (alpha << 24) | 0x00FF8CB4u;       // lavanda suave (ABGR)
+                dl.AddRectFilled(c - half - new Vector2(grow, grow), c + half + new Vector2(grow, grow), col, 10f + grow * 0.9f);
             }
+
             dl.AddImage(tex.Handle, c - half, c + half, new Vector2(0, 0), new Vector2(1, 1), 0xFFFFFFFFu);
         }
         ImGui.End();

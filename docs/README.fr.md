@@ -121,7 +121,7 @@ Parce que c'est un **HUD**, pas un objet solide du monde. Utilisez la première 
 <details>
 <summary><b>Pourquoi dois-je charger un script dans mGBA ?</b></summary>
 
-C'est le moyen qu'offre mGBA 0.10.5 pour relier l'émulateur au mod. Cela prend 10 secondes, une fois à chaque ouverture.
+C'est le moyen qu'offre mGBA 0.10.5 pour relier l'émulateur au mod. Cela prend 10 secondes, une fois à chaque ouverture. Le mod essaie déjà de charger le script tout seul si votre mGBA le permet (selon l'historique des changements de mGBA, les versions de développement 0.11 et suivantes auront cette option).
 
 </details>
 

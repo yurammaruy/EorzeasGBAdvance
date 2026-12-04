@@ -3,8 +3,20 @@
   "Name": "Eorzeas GBAdvance",
   "InternalName": "EorzeasGBAdvance",
   "Punchline": "Jogue Game Boy Advance numa TV dentro de Eorzea.",
-  "Description": "Mostra o emulador mGBA como uma TV no mundo do FFXIV (14, 17, 22 ou 55 polegadas), na frente do seu personagem. Pasta de ROMs propria, pausa com ESC, volume com + e -, suporte a controle, Alt+Tab troca de jogo e o emulador fica escondido perto do relogio. Inclui o mGBA (MPL 2.0) com creditos. Nao inclui jogos.",
+  "Description": "Mostra o emulador mGBA como uma TV (HUD) no FFXIV, em 14, 17, 22 ou 55 polegadas. Pasta de ROMs própria, pausa silenciosa com ESC e ícone arrastável, volume com + e -, controles iguais aos do mGBA, chat livre enquanto joga, 5 idiomas, Alt+Tab troca de jogo e o emulador fica escondido perto do relógio. Inclui o mGBA (MPL 2.0) com créditos. Não inclui jogos.",
   "ApplicableVersion": "any",
   "RepoUrl": "https://github.com/yurammaruy/EorzeasGBAdvance",
-  "Tags": ["emulador", "emulator", "gba", "gameboy", "mgba", "retro"]
+  "Tags": [
+    "emulador",
+    "emulator",
+    "gba",
+    "gameboy",
+    "mgba",
+    "retro"
+  ],
+  "IconUrl": "https://raw.githubusercontent.com/yurammaruy/EorzeasGBAdvance/main/images/icon.png",
+  "ImageUrls": [
+    "https://raw.githubusercontent.com/yurammaruy/EorzeasGBAdvance/main/images/plugin_image_1.png",
+    "https://raw.githubusercontent.com/yurammaruy/EorzeasGBAdvance/main/images/plugin_image_2.png"
+  ]
 }

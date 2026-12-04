@@ -121,7 +121,7 @@ Weil er ein **HUD** ist, kein festes Objekt der Welt. Nutze die Ego-Perspektive 
 <details>
 <summary><b>Warum muss ich ein Skript in mGBA laden?</b></summary>
 
-So bietet mGBA 0.10.5 die Verbindung zwischen Emulator und Mod an. Es dauert 10 Sekunden, einmal bei jedem Start.
+So bietet mGBA 0.10.5 die Verbindung zwischen Emulator und Mod an. Es dauert 10 Sekunden, einmal bei jedem Start. Der Mod versucht bereits, das Skript selbst zu laden, falls dein mGBA das unterstützt (laut mGBA-Änderungsprotokoll sollen Entwicklungsversionen ab 0.11 diese Option haben).
 
 </details>
 

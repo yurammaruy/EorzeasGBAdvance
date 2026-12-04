@@ -121,7 +121,7 @@ Porque ela é uma **HUD**, não um objeto sólido do mundo. Use em primeira pess
 <details>
 <summary><b>Por que preciso carregar um script no mGBA?</b></summary>
 
-É o jeito que o mGBA 0.10.5 oferece para ligar o emulador ao mod. São 10 segundos, uma vez a cada abertura.
+É o jeito que o mGBA 0.10.5 oferece para ligar o emulador ao mod. São 10 segundos, uma vez a cada abertura. O mod já tenta carregar o script sozinho se o mGBA aceitar isso (o histórico de mudanças do mGBA indica que as versões de desenvolvimento 0.11 em diante terão essa opção).
 
 </details>
 
